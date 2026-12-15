@@ -225,6 +225,32 @@ def start_inbound(body: InboundBody, request: Request):
 class ManifestBody(BaseModel):
     checkpoint_size: int
     checkpoint_ledger: list[int]
+    archive_sha256: str | None = None
+
+
+def _owned_session(session_id, auth):
+    sess = db.get_session(_conn, session_id)
+    if not sess:
+        return None
+    txn = db.get_transaction(_conn, sess["transaction_id"])
+    if not txn or txn["source_device_id"] != db.normalize_device_id(auth.device_id):
+        return None
+    if txn.get("owner_user_id") and txn["owner_user_id"] != auth.user_id:
+        return None
+    return sess
+
+
+@router.get("/transactions/{transaction_id}/status")
+def transaction_status(transaction_id: UUID, request: Request):
+    auth = _require_device_auth(request)
+    if isinstance(auth, JSONResponse):
+        return auth
+    txn = db.get_transaction(_conn, str(transaction_id))
+    if (not txn or txn["direction"] != "inbound"
+            or txn["source_device_id"] != db.normalize_device_id(auth.device_id)
+            or (txn.get("owner_user_id") and txn["owner_user_id"] != auth.user_id)):
+        return _err("transaction not found", 404)
+    return {key: txn[key] for key in ("transaction_id", "title_id", "state", "snapshot_sequence", "sha256", "user_key")}
 
 
 @router.post("/sessions/{session_id}/manifest")
@@ -236,7 +262,7 @@ def post_manifest(session_id: UUID, body: ManifestBody, request: Request):
         return _err(f"checkpoint_size must be {CHECKPOINT_SIZE}")
 
     sess_id = str(session_id)
-    sess = db.get_session(_conn, sess_id)
+    sess = _owned_session(sess_id, auth)
     if not sess:
         return _err("session not found", 404)
     if sess["session_state"] != "ACTIVE":
@@ -251,19 +277,38 @@ def post_manifest(session_id: UUID, body: ManifestBody, request: Request):
         if not (0 <= h <= 0xFFFFFFFF):
             return _err("ledger contains out-of-range uint32 value")
 
-    if sess["checkpoint_ledger"] is not None:
-        return JSONResponse(
-            {"ok": True, "server_verified_bytes": sess["server_verified_bytes"]},
-            status_code=200,
-        )
-
-    db.set_session_manifest(_conn, sess_id, json.dumps(body.checkpoint_ledger))
-    log.info(
-        "manifest posted session=%s checkpoints=%d",
-        sess_id[:8],
-        len(body.checkpoint_ledger),
-    )
-    return {"ok": True, "server_verified_bytes": 0}
+    digest = body.archive_sha256
+    if digest is not None:
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+            return _err("invalid SHA-256")
+        digest = digest.lower()
+    # Lock the shared connection across the entire freeze, including the re-read.
+    with _conn._lock:
+        _conn.execute("BEGIN IMMEDIATE")
+        try:
+            sess = _owned_session(sess_id, auth)
+            if not sess or sess["session_state"] != "ACTIVE":
+                return _err("session not active", 409)
+            txn = sess["transaction_id"]
+            if sess["checkpoint_ledger"] is None:
+                db.set_session_manifest(_conn, sess_id, json.dumps(body.checkpoint_ledger))
+                if digest is not None:
+                    _conn.execute("INSERT INTO desktop_upload_guard VALUES (?,?)", (txn, digest))
+            else:
+                guard = _conn.execute(
+                    "SELECT expected_sha256 FROM desktop_upload_guard WHERE transaction_id=?", (txn,)
+                ).fetchone()
+                if (json.loads(sess["checkpoint_ledger"]) != body.checkpoint_ledger
+                        or (guard[0] if guard else None) != digest):
+                    return _err("manifest mismatch", 409)
+            _conn.commit()
+        finally:
+            if _conn.in_transaction:
+                _conn.rollback()
+    result = {"ok": True, "server_verified_bytes": sess["server_verified_bytes"]}
+    if digest is not None:
+        result.update(archive_sha256=digest, transaction_id=txn, strict_parent=True)
+    return result
 
 
 # ── 3. Upload window (idempotent, offset-addressed) ───────────────────────────
@@ -280,7 +325,7 @@ async def upload_window(session_id: UUID, offset: int, request: Request):
         return _err("insufficient storage", 507)
 
     sess_id = str(session_id)
-    sess = db.get_session(_conn, sess_id)
+    sess = _owned_session(sess_id, auth)
     if not sess:
         return _err("session not found", 404)
     if sess["session_state"] != "ACTIVE":
@@ -359,7 +404,7 @@ def commit_upload(session_id: UUID, request: Request):
     if isinstance(auth, JSONResponse):
         return auth
     sess_id = str(session_id)
-    sess = db.get_session(_conn, sess_id)
+    sess = _owned_session(sess_id, auth)
     if not sess:
         return _err("session not found", 404)
 
@@ -436,6 +481,7 @@ def poll_queue(
             if p["checkpoint_ledger"]
             else [],
             "target_profile_uid": p["target_profile_uid"] or "",
+            "archive_sha256": p.get("sha256") or None,
         }
         for p in pending
     ]

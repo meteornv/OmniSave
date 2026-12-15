@@ -163,6 +163,25 @@ def _process(
     # the counter or transaction state lives inside the lock.
     conn.execute("BEGIN IMMEDIATE")
     try:
+        guard = conn.execute(
+            "SELECT expected_sha256 FROM desktop_upload_guard WHERE transaction_id=?",
+            (transaction_id,),
+        ).fetchone()
+        if guard:
+            if guard[0] != sha256 or archive_path.stat().st_size != sess["total_size_bytes"]:
+                raise ValueError("archive integrity check failed")
+            if not is_preservation and txn["parent_sequence_num"] != db.get_head_sequence(conn, title_id):
+                # Leave the candidate on disk. No version, no fanout, no update.
+                conn.execute(
+                    "UPDATE sync_transactions SET state='FAILED',has_conflict=1,"
+                    "sha256=?,snapshot_path=?,updated_at=? WHERE transaction_id=?",
+                    (sha256, str(archive_path), db._now(), transaction_id),
+                )
+                db.log_event(conn, "UPLOAD_CONFLICT", "stale parent", title_id=title_id,
+                             device_id=source_device, transaction_id=transaction_id,
+                             owner_user_id=txn.get("owner_user_id"))
+                conn.commit()
+                return
         if db.save_already_committed(conn, title_id, sha256):
             # Duplicate content — no new artifact, no sequence awarded.
             conn.execute(

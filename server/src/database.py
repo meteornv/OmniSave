@@ -23,6 +23,11 @@ def is_retail_app_id(app_id: str, client_type: str) -> bool:
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 
+CREATE TABLE IF NOT EXISTS desktop_upload_guard (
+    transaction_id TEXT PRIMARY KEY,
+    expected_sha256 TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS devices (
     device_id     TEXT PRIMARY KEY,
     display_name  TEXT NOT NULL DEFAULT '',
@@ -1434,7 +1439,7 @@ def find_uploading_inbound(
         "AND COALESCE(st.parent_sequence_num,-1)=COALESCE(?,-1) "
         "AND COALESCE(st.user_key,'')=COALESCE(?,'') "
         "AND st.total_size_bytes=?",
-        (device_id, title_id.upper(), parent_sequence_num, user_key or "", total_size_bytes),
+        (normalize_device_id(device_id), title_id.upper(), parent_sequence_num, user_key or "", total_size_bytes),
     ).fetchone()
     return (row["transaction_id"], row["session_id"]) if row else None
 
@@ -1725,7 +1730,7 @@ def create_outbound_transaction(
 
 def get_pending_outbound(conn, device_id: str) -> list:
     rows = conn.execute(
-        "SELECT transaction_id,title_id,snapshot_sequence,total_size_bytes,"
+        "SELECT transaction_id,title_id,snapshot_sequence,total_size_bytes,sha256,"
         "checkpoint_ledger,COALESCE(user_key,'') AS user_key,"
         "COALESCE(target_profile_uid,'') AS target_profile_uid "
         "FROM sync_transactions "

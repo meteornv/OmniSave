@@ -47,9 +47,8 @@ def require_device_auth(conn, request: Request) -> "TrustedDevice | JSONResponse
     row = db.get_device_auth_by_token(conn, token)
     if not row or row["device_id"] != device_id:
         log.warning(
-            "auth: token mismatch device=%s token_prefix=%.12s path=%s",
+            "auth: token mismatch device=%s path=%s",
             device_id,
-            token,
             request.url.path,
         )
         return JSONResponse({"error": "invalid device token"}, status_code=401)

@@ -173,24 +173,44 @@ def _supersede_uninstalled_failed_outbounds(conn) -> None:
 
 
 def _recover_interrupted_processing(conn, staging_dir: Path, archive_dir: Path) -> None:
-    """Re-complete PROCESSING transactions where archive is already on disk.
+    """Finish an accepted commit interrupted before or after its archive move.
 
-    Handles the atomicity gap in processing._process: shutil.move succeeds but the
-    process dies before conn.commit(). On restart the transaction is stuck in PROCESSING
-    with the archive already in place. Re-run _run so the DB is brought into sync.
-    Must run BEFORE _expire_stale_uploads so recent crashes are recovered, not expired.
+    Only recover fully verified, completed upload sessions. Before the worker
+    has moved the archive, check the staged size and persisted checkpoint
+    ledger again. Direct ingests without a ledger retain their existing
+    archive-only recovery behavior. The worker still applies the existing
+    SHA-256, parent-version, dedup and publication rules.
     """
     rows = conn.execute(
-        "SELECT st.transaction_id, us.session_id "
+        "SELECT st.transaction_id, us.session_id, us.total_size_bytes, us.checkpoint_ledger "
         "FROM sync_transactions st "
         "JOIN upload_sessions us ON us.transaction_id = st.transaction_id "
-        "WHERE st.state = 'PROCESSING'"
+        "WHERE st.direction = 'inbound' AND st.state = 'PROCESSING' "
+        "AND us.session_state = 'COMPLETED' "
+        "AND us.server_verified_bytes = us.total_size_bytes"
     ).fetchall()
     for row in rows:
         txn_id = row["transaction_id"]
-        if (archive_dir / txn_id / "save.zip").exists():
-            log.info("startup: recovering interrupted processing txn=%s", txn_id[:8])
-            processing._run(txn_id, row["session_id"], staging_dir, archive_dir, conn.path)
+        session_id = row["session_id"]
+        archive_file = archive_dir / txn_id / "save.zip"
+        staging_file = staging_dir / session_id / "save.zip"
+        try:
+            if staging_file.is_file():
+                ledger = row["checkpoint_ledger"]
+                if (
+                    ledger is None
+                    or staging_file.stat().st_size != row["total_size_bytes"]
+                    or _compute_ledger(staging_file) != json.loads(ledger)
+                ):
+                    log.warning("startup: staged recovery not verified txn=%s", txn_id[:8])
+                    continue
+            elif not archive_file.is_file():
+                continue
+        except (OSError, ValueError) as exc:
+            log.warning("startup: cannot verify recovery txn=%s: %s", txn_id[:8], exc)
+            continue
+        log.info("startup: recovering interrupted processing txn=%s", txn_id[:8])
+        processing._run(txn_id, session_id, staging_dir, archive_dir, conn.path)
 
 
 def _commit_complete_uploaded_sessions(conn, staging_dir: Path, archive_dir: Path) -> None:

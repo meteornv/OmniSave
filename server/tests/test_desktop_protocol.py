@@ -8,6 +8,7 @@ from uuid import UUID
 import xxhash
 import database as db
 import processing
+import startup
 import sync_api as api
 
 
@@ -78,6 +79,60 @@ class DesktopProtocol(unittest.TestCase):
         a,b,_ = self.start(b"one")
         self.assertEqual(self.process(a,b,b"two")["state"], "FAILED")
         self.assertIsNone(db.get_head_sequence(self.conn, self.title))
+
+    def staged_commit(self, data, strict=True, parent=None):
+        tid, sid, _ = self.start(data, strict=strict, parent=parent)
+        staging = self.root / sid / "save.zip"
+        staging.parent.mkdir()
+        staging.write_bytes(data)
+        db.advance_server_verified(self.conn, sid, len(data))
+        self.assertEqual(db.transition_to_processing(self.conn, sid), tid)
+        return tid, sid, staging
+
+    def recover(self):
+        startup._recover_interrupted_processing(self.conn, self.root, self.root / "archive")
+
+    def test_restart_after_commit_before_worker_move(self):
+        data = b"save before restart"
+        tid, sid, staging = self.staged_commit(data)
+        self.assertEqual(api.transaction_status(UUID(tid), None)["state"], "PROCESSING")
+        self.recover()
+        self.recover()  # Subsequent restarts must not create another snapshot.
+        result = api.transaction_status(UUID(tid), None)
+        self.assertEqual(result["snapshot_sequence"], 1)
+        self.assertEqual(result["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual((self.root / "archive" / tid / "save.zip").read_bytes(), data)
+        self.assertFalse(staging.exists())
+        self.assertEqual(db.get_head_sequence(self.conn, self.title), 1)
+
+    def test_restart_recovers_legacy_upload_after_archive_move(self):
+        data = b"legacy upload"
+        tid, sid, staging = self.staged_commit(data, strict=False)
+        archive = self.root / "archive" / tid / "save.zip"
+        archive.parent.mkdir(parents=True)
+        staging.rename(archive)
+        self.recover()
+        self.assertEqual(api.transaction_status(UUID(tid), None)["snapshot_sequence"], 1)
+        self.assertEqual(archive.read_bytes(), data)
+
+    def test_restart_does_not_publish_a_truncated_staging_file(self):
+        tid, sid, staging = self.staged_commit(b"complete save")
+        staging.write_bytes(b"partial")
+        self.recover()
+        self.assertEqual(api.transaction_status(UUID(tid), None)["state"], "PROCESSING")
+        self.assertIsNone(db.get_head_sequence(self.conn, self.title))
+        self.assertTrue(staging.is_file())
+
+    def test_restart_keeps_strict_stale_parent_candidate_unpublished(self):
+        tid, sid, staging = self.staged_commit(b"interrupted candidate")
+        other, session, _ = self.start(b"new accepted head")
+        self.assertEqual(self.process(other, session, b"new accepted head")["snapshot_sequence"], 1)
+        self.recover()
+        self.assertEqual(api.transaction_status(UUID(tid), None)["state"], "FAILED")
+        self.assertEqual(db.get_head_sequence(self.conn, self.title), 1)
+        self.assertEqual(
+            (self.root / "archive" / tid / "save.zip").read_bytes(), b"interrupted candidate"
+        )
 
     def test_legacy(self):
         a,b,body = self.start(b"one", False)

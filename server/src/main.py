@@ -22,6 +22,8 @@ import startup
 import sync_api
 import sync_deliver_api
 import titledb
+import nx_metadata
+from fastapi import Response
 import ui_api
 
 VERSION = os.environ.get("OMNISAVE_VERSION", "unknown")
@@ -63,6 +65,15 @@ app.include_router(sync_deliver_api.router)
 app.include_router(activity_api.router)
 app.include_router(ui_api.router)
 app.include_router(romm_api.router)
+
+
+@app.get("/api/nx-icons/{tid}")
+def nx_icon(tid: str):
+    data = nx_metadata.load_icon(tid)
+    if not data:
+        return Response(status_code=404)
+    return Response(data, media_type=nx_metadata.image_type(data),
+                    headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"})
 
 
 @app.get("/api/health")

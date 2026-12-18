@@ -14,6 +14,7 @@ Custom override via OMNISAVE_TITLEDB env var (path to local JSON, any region)
 takes over entirely for the US slot; regional prefetch still runs.
 """
 
+import nx_metadata
 import json
 import logging
 import os
@@ -238,6 +239,7 @@ def prefetch() -> None:
     Set OMNISAVE_TITLEDB_SKIP_REGIONS=true to skip regional downloads entirely.
     """
     global _warmup_us_started
+    nx_metadata.start()
     log.info("titledb: prefetch pid=%d skip_regions=%s", os.getpid(), _SKIP_REGIONS)
 
     def _set_us(parsed):
@@ -310,7 +312,7 @@ def resolve_game_name(title_id: str, conn=None) -> str | None:
         label = database.get_label(conn, "game", title_id.upper())
         if label:
             return label
-    return get_us_name(title_id) or _extract_name(_ensure_extra().get(title_id.upper()))
+    return get_us_name(title_id) or _extract_name(_ensure_extra().get(title_id.upper())) or nx_metadata.name(title_id.upper())
 
 
 def get_icon_url(title_id: str) -> str | None:
@@ -321,7 +323,7 @@ def get_icon_url(title_id: str) -> str | None:
     entry = _ensure_extra().get(tid)
     if isinstance(entry, dict) and entry.get("iconUrl"):
         return entry["iconUrl"]
-    return None
+    return nx_metadata.icon(tid)
 
 
 _NAME_STRIP_RE = re.compile(r"[™®©:'\"\-!?,.]")
